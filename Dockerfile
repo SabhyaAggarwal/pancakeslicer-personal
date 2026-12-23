@@ -1,0 +1,15 @@
+FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS web
+WORKDIR /src
+COPY src/web/package.json src/web/package-lock.json web/
+RUN npm ci --prefix web --no-audit --no-fund
+COPY src .
+RUN npm run build --prefix web && find web/dist \( -name '*.map' -o -name '*.d.ts' -o -name bundle-report.json \) -delete
+
+FROM golang:1.27.2-trixie AS server
+WORKDIR /src
+COPY src/server server
+RUN cd server && CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -mod=vendor -ldflags '-s -w' -o /orca-webapp-server .
+
+FROM ghcr.io/zimengxiong/pancakeslicer:latest
+COPY --from=server /orca-webapp-server /app/engine/orca-webapp-server
+COPY --from=web /src/web/dist /app/web
