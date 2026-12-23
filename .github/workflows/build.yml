@@ -12,7 +12,7 @@ env:
   UPSTREAM: ZimengXiong/PancakeSlicer
   FORK: SabhyaAggarwal/PancakeSlicer
   BRANCHES: external-spool-edit external-multicolor
-  IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer
+  IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer-personal
   GH_TOKEN: ${{ github.token }}
 jobs:
   image:
