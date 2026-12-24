@@ -33,6 +33,7 @@ jobs:
           base=origin/main
           git diff --quiet "$tag" origin/main -- engine || base=$tag
           git checkout -q --detach "$base"
+          if git merge-base --is-ancestor 82f1bc53 HEAD; then BRANCHES=external-multicolor; fi
           git config user.name 'Sabhya Aggarwal'
           git config user.email '107678005+SabhyaAggarwal@users.noreply.github.com'
           key="$(git rev-parse HEAD)"
