@@ -11,7 +11,7 @@ concurrency: build
 env:
   UPSTREAM: ZimengXiong/PancakeSlicer
   FORK: SabhyaAggarwal/PancakeSlicer
-  BRANCHES: external-spool-edit external-multicolor
+  BRANCHES: external-spool-edit personal-multicolor
   IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer-personal
   GH_TOKEN: ${{ github.token }}
 jobs:
