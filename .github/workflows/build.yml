@@ -5,51 +5,160 @@ on:
   schedule:
     - cron: '17,47 * * * *'
 permissions:
-  contents: read
+  contents: write
   packages: write
+  issues: write
 concurrency: build
 env:
   UPSTREAM: ZimengXiong/PancakeSlicer
   FORK: SabhyaAggarwal/PancakeSlicer
-  BRANCHES: external-spool-edit personal-multicolor
+  BRANCHES: external-multicolor external-multicolor-062
   IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer-personal
   GH_TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: bash
 jobs:
-  image:
-    runs-on: ubuntu-24.04-arm
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      key: ${{ steps.plan.outputs.key }}
+      build: ${{ steps.plan.outputs.build }}
+      engine: ${{ steps.plan.outputs.engine }}
+      need-engine: ${{ steps.plan.outputs.need-engine }}
+      need-reference: ${{ steps.plan.outputs.need-reference }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - id: src
+        with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
+      - id: plan
         run: |
           set -euo pipefail
-          git clone -q --filter=blob:none "https://github.com/$UPSTREAM.git" src
-          cd src
-          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
-          base=origin/main
-          git diff --quiet "$tag" origin/main -- engine || base=$tag
-          git checkout -q --detach "$base"
-          if git merge-base --is-ancestor 82f1bc53 HEAD; then BRANCHES=external-multicolor; fi
-          git config user.name 'Sabhya Aggarwal'
-          git config user.email '107678005+SabhyaAggarwal@users.noreply.github.com'
-          key="$(git rev-parse HEAD)"
-          for b in $BRANCHES; do
-            git fetch -q "https://github.com/$FORK.git" "$b"
-            key="$key $(git rev-parse FETCH_HEAD)"
-            git merge -q --no-edit FETCH_HEAD
-          done
-          digest=$(docker buildx imagetools inspect ghcr.io/zimengxiong/pancakeslicer:latest --format '{{.Manifest.Digest}}')
-          key=$(echo "$key $digest $GITHUB_SHA" | sha256sum | cut -c1-16)
-          echo "Building from $base ($(git rev-parse --short "$base")) with $BRANCHES"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-          rm -rf .git
-          if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then echo "fresh=true" >> "$GITHUB_OUTPUT"; fi
-      - if: steps.src.outputs.fresh != 'true'
+          out() { echo "$1=$2" | tee -a "$GITHUB_OUTPUT"; }
+          open_issue() { gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$1"; }
+          tag=$(gh api "repos/$UPSTREAM/releases?per_page=20" --jq 'map(select((.draft|not) and (.tag_name|test("^v[0-9]"))))|sort_by(.published_at)|last.tag_name')
+          out tag "$tag"
+          rc=0; ./prepare.sh "$tag" || rc=$?
+          if [ $rc = 4 ]; then
+            title="$tag conflicts with the multi-color branch"
+            open_issue "$title" || gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "The site stays on the previous build until the branch is updated."
+            out build false; exit 0
+          fi
+          [ $rc = 0 ] || exit $rc
+          key=$( (git -C src rev-parse 'HEAD^{tree}'; echo "$tag") | sha256sum | cut -c1-16)
+          out key "$key"
+          if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then out build false; exit 0; fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && open_issue "Build failed for $tag ($key)"; then out build false; exit 0; fi
+          out build true
+          ( cd src; GITHUB_OUTPUT=/tmp/keys .github/scripts/build/keys.sh linux-arm64 linux )
+          . /tmp/keys
+          engine=engine-$(echo "$engine" | sha256sum | cut -c1-16)
+          out engine "$engine"
+          if docker buildx imagetools inspect "$IMAGE:$engine" >/dev/null 2>&1; then out need-engine false; else out need-engine true; fi
+          if gh release view prebuilt --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -qxF "$reference"; then out need-reference false; else out need-reference true; fi
+
+  reference:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.need-reference == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}" tag
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - uses: actions/setup-node@v5
+        with: {node-version: '26'}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: src/server/go.mod, cache: false}
+      - working-directory: src
         run: |
-          docker build --pull --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:${{ steps.src.outputs.key }}" -t "$IMAGE:latest" .
-          docker push "$IMAGE:${{ steps.src.outputs.key }}"
+          set -euo pipefail
+          GITHUB_OUTPUT=/tmp/keys .github/scripts/build/keys.sh linux-x64 linux; . /tmp/keys
+          b=.github/scripts/build/prebuilt.sh
+          rc=0; GITHUB_REPOSITORY=$UPSTREAM $b fetch "$reference" desktop/build/reference || rc=$?
+          if [ $rc = 3 ]; then
+            GITHUB_REPOSITORY=$UPSTREAM $b fetch "$engine" build-native/tool
+            GITHUB_REPOSITORY=$UPSTREAM $b fetch "$deps" engine/deps/build
+            .github/scripts/build/apt-install.sh patchelf --engine-libs
+            pip install --quiet -r engine/scripts/qualification/requirements.txt
+            npm ci --prefix web --no-audit --no-fund
+            npm run build --prefix web
+            mkdir -p build-native/tool/lib
+            ldd build-native/tool/nonplanar_slice_tool | awk '/=> \// {print $3}' | while read -r l; do
+              case "$(basename "$l")" in libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) ;; *) cp -L "$l" build-native/tool/lib/ ;; esac
+            done
+            for l in build-native/tool/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
+            patchelf --set-rpath '$ORIGIN/lib' build-native/tool/nonplanar_slice_tool
+            python desktop/scripts/stage-ci.py --os linux --arch x64 --tool build-native/tool/nonplanar_slice_tool \
+              --reference desktop/build/reference --engine-source "$source" --image pancakeslicer-check:reference --reference-only
+          elif [ $rc != 0 ]; then exit $rc; fi
+          $b publish "$reference" desktop/build/reference .
+
+  engine:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.need-engine == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}" tag
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
+      - working-directory: src
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+          df -h /
+          cat Dockerfile - > /tmp/Dockerfile <<'D'
+
+          FROM scratch AS engine-out
+          COPY --from=engine /keys /keys
+          COPY --from=engine /src/build-native/tool /src/build-native/tool
+          COPY --from=engine /src/engine/deps/build/OrcaSlicer_dep/usr/local/share /src/engine/deps/build/OrcaSlicer_dep/usr/local/share
+          D
+          docker buildx build --progress plain -f /tmp/Dockerfile --target engine-out --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:${{ needs.plan.outputs.engine }}" --load .
+          docker push "$IMAGE:${{ needs.plan.outputs.engine }}"
+
+  image:
+    needs: [plan, reference, engine]
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' && needs.reference.result != 'failure' && needs.engine.result != 'failure' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}"
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
+      - working-directory: src
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          KEY: ${{ needs.plan.outputs.key }}
+        run: |
+          set -euo pipefail
+          docker buildx build --progress plain --build-context "engine=docker-image://$IMAGE:${{ needs.plan.outputs.engine }}" \
+            --build-arg PREBUILT_REPO="$GITHUB_REPOSITORY" --build-arg VERSION="${TAG#v}" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$KEY" -t "$IMAGE:latest" --load .
+          docker run -d --name check -p 6868:6868 "$IMAGE:$KEY"
+          for i in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:6868/ && break; sleep 2; done
+          curl -fsS -o /dev/null http://127.0.0.1:6868/ || { docker logs check; exit 1; }
+          docker logs check
+          docker push "$IMAGE:$KEY"
           docker push "$IMAGE:latest"
+      - name: Restart the site
+        env: {RESTART_URL: '${{ secrets.RESTART_URL }}'}
+        run: |
+          [ -n "$RESTART_URL" ] || { echo "no restart url set"; exit 0; }
+          curl -fsS --retry 5 --retry-all-errors -o /dev/null -X POST "$RESTART_URL"
+
+  report:
+    needs: [plan, reference, engine, image]
+    if: ${{ failure() && needs.plan.outputs.key != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          title="Build failed for ${{ needs.plan.outputs.tag }} (${{ needs.plan.outputs.key }})"
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$title" || \
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
