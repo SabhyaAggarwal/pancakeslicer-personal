@@ -12,7 +12,7 @@ concurrency: build
 env:
   UPSTREAM: ZimengXiong/PancakeSlicer
   FORK: SabhyaAggarwal/PancakeSlicer
-  BRANCHES: external-multicolor external-multicolor-062
+  BRANCHES: external-multicolor-062 external-multicolor
   IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer-personal
   GH_TOKEN: ${{ github.token }}
 defaults:
