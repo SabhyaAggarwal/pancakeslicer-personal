@@ -46,7 +46,7 @@ jobs:
             out build false; exit 0
           fi
           [ $rc = 0 ] || exit $rc
-          key=$( (git -C src rev-parse 'HEAD^{tree}'; echo "$tag") | sha256sum | cut -c1-16)
+          key=$( (git -C src rev-parse 'HEAD^{tree}'; echo "$tag stamped") | sha256sum | cut -c1-16)
           out key "$key"
           if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then out build false; exit 0; fi
           if [ "$GITHUB_EVENT_NAME" = schedule ] && open_issue "Build failed for $tag ($key)"; then out build false; exit 0; fi
@@ -138,12 +138,15 @@ jobs:
           KEY: ${{ needs.plan.outputs.key }}
         run: |
           set -euo pipefail
+          npm pkg set version="${TAG#v}" --prefix web
           docker buildx build --progress plain --build-context "engine=docker-image://$IMAGE:${{ needs.plan.outputs.engine }}" \
             --build-arg PREBUILT_REPO="$GITHUB_REPOSITORY" --build-arg VERSION="${TAG#v}" \
             --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$KEY" -t "$IMAGE:latest" --load .
           docker run -d --name check -p 6868:6868 "$IMAGE:$KEY"
           for i in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:6868/ && break; sleep 2; done
           curl -fsS -o /dev/null http://127.0.0.1:6868/ || { docker logs check; exit 1; }
+          docker cp check:/app/web /tmp/web
+          grep -rqF "\`${TAG#v}\`" /tmp/web/assets --include='startup-*.js' || { echo "The web app doesn't report ${TAG#v}"; exit 1; }
           docker logs check
           docker push "$IMAGE:$KEY"
           docker push "$IMAGE:latest"
