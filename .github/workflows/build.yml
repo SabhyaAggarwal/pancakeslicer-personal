@@ -33,12 +33,28 @@ jobs:
       - uses: docker/login-action@v3
         with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
       - id: plan
+        env: {RESTART_URL: '${{ secrets.RESTART_URL }}'}
         run: |
           set -euo pipefail
           out() { echo "$1=$2" | tee -a "$GITHUB_OUTPUT"; }
           open_issue() { gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$1"; }
           tag=$(gh api "repos/$UPSTREAM/releases?per_page=20" --jq 'map(select((.draft|not) and (.tag_name|test("^v[0-9]"))))|sort_by(.published_at)|last.tag_name')
           out tag "$tag"
+          official="ghcr.io/${UPSTREAM,,}:${tag#v}"
+          if docker buildx imagetools inspect "$official" 2>/dev/null | grep -q 'linux/arm64'; then
+            digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+            want=$(digest "$official")
+            if [ "$want" != "$(digest "$IMAGE:latest")" ]; then
+              docker buildx imagetools create -t "$IMAGE:latest" "$official"
+              [ "$want" = "$(digest "$IMAGE:latest")" ]
+              curl -fsS --retry 5 --retry-all-errors -o /dev/null -X POST "$RESTART_URL"
+              echo "Copied $official"
+            fi
+            out build false; exit 0
+          fi
+          if [ "$(gh api "repos/$UPSTREAM/releases/tags/$tag" --jq .prerelease)" = false ]; then
+            echo "Waiting for $official"; out build false; exit 0
+          fi
           rc=0; ./prepare.sh "$tag" || rc=$?
           if [ $rc = 4 ]; then
             title="$tag conflicts with the multi-color branch"
