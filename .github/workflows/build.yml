@@ -11,8 +11,7 @@ permissions:
 concurrency: build
 env:
   UPSTREAM: ZimengXiong/PancakeSlicer
-  FORK: SabhyaAggarwal/PancakeSlicer
-  BRANCHES: external-multicolor-062 external-multicolor
+  AUTHOR: SabhyaAggarwal
   IMAGE: ghcr.io/sabhyaaggarwal/pancakeslicer-personal
   GH_TOKEN: ${{ github.token }}
 defaults:
@@ -23,6 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
+      base: ${{ steps.plan.outputs.base }}
+      prs: ${{ steps.plan.outputs.prs }}
       key: ${{ steps.plan.outputs.key }}
       build: ${{ steps.plan.outputs.build }}
       engine: ${{ steps.plan.outputs.engine }}
@@ -38,33 +39,27 @@ jobs:
           set -euo pipefail
           out() { echo "$1=$2" | tee -a "$GITHUB_OUTPUT"; }
           open_issue() { gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$1"; }
-          tag=$(gh api "repos/$UPSTREAM/releases?per_page=20" --jq 'map(select((.draft|not) and (.tag_name|test("^v[0-9]"))))|sort_by(.published_at)|last.tag_name')
-          out tag "$tag"
-          official="ghcr.io/${UPSTREAM,,}:${tag#v}"
-          if docker buildx imagetools inspect "$official" 2>/dev/null | grep -q 'linux/arm64'; then
+          base=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
+          prs=$(gh pr list --repo "$UPSTREAM" --author "$AUTHOR" --base main --state open --limit 100 --json number,headRefOid --jq 'sort_by(.number)|map("\(.number):\(.headRefOid)")|join(" ")')
+          ./prepare.sh "$base" "$prs"
+          for n in $(cat conflicts); do
+            title="#$n conflicts and was left out"
+            open_issue "$title" || gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "The site is built without https://github.com/$UPSTREAM/pull/$n until its branch is updated."
+          done
+          prs=$(paste -sd' ' merged)
+          tag=$(git -C src describe --tags --abbrev=0 --match 'v[0-9]*' "$base")
+          out tag "$tag"; out base "$base"; out prs "$prs"
+          echo "main ${base:0:8} ($tag) with: ${prs:-no PRs}" >> "$GITHUB_STEP_SUMMARY"
+          key=$( (git -C src rev-parse 'HEAD^{tree}'; echo "$tag stamped") | sha256sum | cut -c1-16)
+          out key "$key"
+          if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then
             digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
-            want=$(digest "$official")
-            if [ "$want" != "$(digest "$IMAGE:latest")" ]; then
-              docker buildx imagetools create -t "$IMAGE:latest" "$official"
-              [ "$want" = "$(digest "$IMAGE:latest")" ]
+            if [ "$(digest "$IMAGE:$key")" != "$(digest "$IMAGE:latest")" ]; then
+              docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$key"
               curl -fsS --retry 5 --retry-all-errors -o /dev/null -X POST "$RESTART_URL"
-              echo "Copied $official"
             fi
             out build false; exit 0
           fi
-          if [ "$(gh api "repos/$UPSTREAM/releases/tags/$tag" --jq .prerelease)" = false ]; then
-            echo "Waiting for $official"; out build false; exit 0
-          fi
-          rc=0; ./prepare.sh "$tag" || rc=$?
-          if [ $rc = 4 ]; then
-            title="$tag conflicts with the multi-color branch"
-            open_issue "$title" || gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "The site stays on the previous build until the branch is updated."
-            out build false; exit 0
-          fi
-          [ $rc = 0 ] || exit $rc
-          key=$( (git -C src rev-parse 'HEAD^{tree}'; echo "$tag stamped") | sha256sum | cut -c1-16)
-          out key "$key"
-          if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then out build false; exit 0; fi
           if [ "$GITHUB_EVENT_NAME" = schedule ] && open_issue "Build failed for $tag ($key)"; then out build false; exit 0; fi
           out build true
           ( cd src; GITHUB_OUTPUT=/tmp/keys .github/scripts/build/keys.sh linux-arm64 linux )
@@ -81,36 +76,25 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}" tag
-      - uses: actions/setup-python@v6
-        with: {python-version: '3.13'}
-      - uses: actions/setup-node@v5
-        with: {node-version: '26'}
-      - uses: actions/setup-go@v6
-        with: {go-version-file: src/server/go.mod, cache: false}
+      - run: ./prepare.sh "${{ needs.plan.outputs.base }}" "${{ needs.plan.outputs.prs }}"
       - working-directory: src
         run: |
           set -euo pipefail
           GITHUB_OUTPUT=/tmp/keys .github/scripts/build/keys.sh linux-x64 linux; . /tmp/keys
           b=.github/scripts/build/prebuilt.sh
-          rc=0; GITHUB_REPOSITORY=$UPSTREAM $b fetch "$reference" desktop/build/reference || rc=$?
+          rc=0; GITHUB_REPOSITORY=$UPSTREAM $b fetch "$reference" /tmp/reference || rc=$?
           if [ $rc = 3 ]; then
-            GITHUB_REPOSITORY=$UPSTREAM $b fetch "$engine" build-native/tool
-            GITHUB_REPOSITORY=$UPSTREAM $b fetch "$deps" engine/deps/build
-            .github/scripts/build/apt-install.sh patchelf --engine-libs
-            pip install --quiet -r engine/scripts/qualification/requirements.txt
-            npm ci --prefix web --no-audit --no-fund
-            npm run build --prefix web
-            mkdir -p build-native/tool/lib
-            ldd build-native/tool/nonplanar_slice_tool | awk '/=> \// {print $3}' | while read -r l; do
-              case "$(basename "$l")" in libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) ;; *) cp -L "$l" build-native/tool/lib/ ;; esac
-            done
-            for l in build-native/tool/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
-            patchelf --set-rpath '$ORIGIN/lib' build-native/tool/nonplanar_slice_tool
-            python desktop/scripts/stage-ci.py --os linux --arch x64 --tool build-native/tool/nonplanar_slice_tool \
-              --reference desktop/build/reference --engine-source "$source" --image pancakeslicer-check:reference --reference-only
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+            cat Dockerfile - > /tmp/Dockerfile <<'D'
+
+          FROM scratch AS reference-out
+          COPY --from=stage /reference /
+          D
+            docker buildx build --progress plain -f /tmp/Dockerfile --target reference-out --build-arg PREBUILT_REPO="$GITHUB_REPOSITORY" \
+              --output type=local,dest=/tmp/reference .
           elif [ $rc != 0 ]; then exit $rc; fi
-          $b publish "$reference" desktop/build/reference .
+          [ -n "$(ls /tmp/reference)" ]
+          $b publish "$reference" /tmp/reference .
 
   engine:
     needs: plan
@@ -119,7 +103,7 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}" tag
+      - run: ./prepare.sh "${{ needs.plan.outputs.base }}" "${{ needs.plan.outputs.prs }}"
       - uses: docker/login-action@v3
         with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
       - working-directory: src
@@ -145,7 +129,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - run: ./prepare.sh "${{ needs.plan.outputs.tag }}"
+      - run: ./prepare.sh "${{ needs.plan.outputs.base }}" "${{ needs.plan.outputs.prs }}"
       - uses: docker/login-action@v3
         with: {registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}'}
       - working-directory: src
